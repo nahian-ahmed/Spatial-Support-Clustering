@@ -513,3 +513,22 @@ get_occu_map_diff <- function(occu_map_gt, occu_map) {
   return(occu_map_diff)
 }
 ########
+
+
+#' Scale Fractional Spatial Support Matrix W in [0, 1] to Area Weights (km^2)
+#'
+#' Converts fractional support weights produced by `voronoiTessellations`, `regionGrowing`,
+#' or `graphDiffusion` into the km^2 overlap weights expected by `occuPPM`.
+scale_support_to_area <- function(W, reference_raster = NULL, cell_area_km2 = NULL) {
+  if (is.null(cell_area_km2)) {
+    if (is.null(reference_raster)) {
+      stop("Either reference_raster or cell_area_km2 must be provided.")
+    }
+    r_res <- terra::res(reference_raster)
+    cell_area_km2 <- (r_res[1] / 1000) * (r_res[2] / 1000)
+  }
+
+  W_area <- methods::as(W * cell_area_km2, "dgCMatrix")
+  rownames(W_area) <- rownames(W)
+  return(W_area)
+}

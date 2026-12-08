@@ -10,95 +10,205 @@ library(dplyr)
 library(sf)
 
 
-summarize_clusterings <- function(all_clusterings, all_site_geometries, units = "m") {
+# summarize_clusterings <- function(all_clusterings, all_site_geometries, units = "m") {
   
+#   all_summaries_list <- list()
+  
+#   # Set unit divisors
+#   area_divisor <- 1.0
+#   area_unit_label <- "m2"
+  
+#   if (units == "km") {
+#     area_divisor <- 1000000.0
+#     area_unit_label <- "km2"
+#   }
+  
+#   for (method_name in names(all_clusterings)) {
+    
+#     cat(paste("--- Summarizing clustering for:", method_name, "---\n"))
+    
+#     # 1. Get the correct points dataframe
+#     cluster_data <- all_clusterings[[method_name]]
+#     if (is.list(cluster_data) && "result_df" %in% names(cluster_data)) {
+#       cluster_data <- cluster_data$result_df
+#     }
+    
+#     # 2. Get the correct geometries dataframe
+#     geom_data <- all_site_geometries[[method_name]]
+    
+#     # Skip if either is missing (e.g., a method failed)
+#     if (is.null(cluster_data) || is.null(geom_data)) {
+#       cat(paste("    - WARNING: Missing cluster or geometry data for", method_name, ". Skipping.\n"))
+#       next
+#     }
+    
+#     # --- 3. Calculate Point Stats (Metrics 1-5) ---
+#     # (n_points per site)
+#     point_stats <- cluster_data %>%
+#       group_by(site) %>%
+#       dplyr::summarise(n_points = n())%>%
+#       dplyr::mutate(site = as.character(site))
+      
+ 
+#     # --- 5. Calculate Area Stats (Metrics 10-13) ---
+#     # (area of the site geometry)
+#     # Geometries are in Albers (meters), so st_area() returns m^2
+#     geom_data$area_m2 <- as.numeric(sf::st_area(geom_data))
+    
+
+#     if("site" %in% names(geom_data)) {
+#         geom_data$site <- as.character(geom_data$site)
+#     }
+    
+#     # --- 6. Join all stats by site ---
+#     # We use geom_data as the base, as it represents the definitive list of sites
+#     site_summary <- geom_data %>%
+#       dplyr::left_join(point_stats, by = "site") 
+      
+#     # Handle sites that might have had 0 points (n_points=NA)
+#     # site_summary$n_points[is.na(site_summary$n_points)] <- 0
+
+      
+#     # --- 7. Apply Unit Conversions ---
+#     site_summary$area <- site_summary$area_m2 / area_divisor
+    
+#     # --- 8. Aggregate final metrics for the method ---
+#     method_summary <- site_summary %>%
+#       sf::st_drop_geometry() %>% # Drop geometry before summarizing
+#       dplyr::summarise(
+#         n_sites = n(),
+#         min_points = min(n_points),
+#         max_points = max(n_points),
+#         mean_points = mean(n_points),
+        
+#         min_area = min(area),
+#         max_area = max(area),
+#         mean_area = mean(area)
+#       )
+    
+#     method_summary$method <- method_name
+    
+#     # Add to our list
+#     all_summaries_list[[method_name]] <- method_summary
+#   }
+  
+#   # Combine all method summaries into one dataframe
+#   final_df <- dplyr::bind_rows(all_summaries_list)
+  
+#   # Rename columns to include units
+#   colnames(final_df) <- gsub("_area", paste0("_area_", area_unit_label), colnames(final_df))
+  
+#   # Reorder columns to be logical
+#   final_df <- final_df %>%
+#     dplyr::select(
+#       method,
+#       n_sites,
+#       min_points,
+#       max_points,
+#       mean_points,
+#       dplyr::starts_with("min_area"),
+#       dplyr::starts_with("max_area"),
+#       dplyr::starts_with("mean_area"),
+#     )
+  
+#   return(final_df)
+# }
+
+
+
+summarize_clusterings <- function(
+    all_clusterings,
+    all_site_geometries,
+    units = "m",
+    all_w_matrices = NULL
+) {
+
   all_summaries_list <- list()
-  
-  # Set unit divisors
+
   area_divisor <- 1.0
   area_unit_label <- "m2"
-  
+
   if (units == "km") {
     area_divisor <- 1000000.0
     area_unit_label <- "km2"
   }
-  
+
   for (method_name in names(all_clusterings)) {
-    
+
     cat(paste("--- Summarizing clustering for:", method_name, "---\n"))
-    
-    # 1. Get the correct points dataframe
+
+    # 1. Extract points dataframe
     cluster_data <- all_clusterings[[method_name]]
     if (is.list(cluster_data) && "result_df" %in% names(cluster_data)) {
       cluster_data <- cluster_data$result_df
+    } else if (is.list(cluster_data) && "data" %in% names(cluster_data)) {
+      cluster_data <- cluster_data$data
     }
-    
-    # 2. Get the correct geometries dataframe
-    geom_data <- all_site_geometries[[method_name]]
-    
-    # Skip if either is missing (e.g., a method failed)
-    if (is.null(cluster_data) || is.null(geom_data)) {
-      cat(paste("    - WARNING: Missing cluster or geometry data for", method_name, ". Skipping.\n"))
+
+    if (is.null(cluster_data)) {
+      cat(paste("    - WARNING: Missing cluster data for", method_name, ". Skipping.\n"))
       next
     }
-    
-    # --- 3. Calculate Point Stats (Metrics 1-5) ---
-    # (n_points per site)
-    point_stats <- cluster_data %>%
-      group_by(site) %>%
-      dplyr::summarise(n_points = n())%>%
-      dplyr::mutate(site = as.character(site))
-      
- 
-    # --- 5. Calculate Area Stats (Metrics 10-13) ---
-    # (area of the site geometry)
-    # Geometries are in Albers (meters), so st_area() returns m^2
-    geom_data$area_m2 <- as.numeric(sf::st_area(geom_data))
-    
 
-    if("site" %in% names(geom_data)) {
-        geom_data$site <- as.character(geom_data$site)
+    # 2. Extract polygon geometry or area-weighted W matrix
+    geom_data <- if (!is.null(all_site_geometries)) all_site_geometries[[method_name]] else NULL
+    w_data <- if (!is.null(all_w_matrices)) all_w_matrices[[method_name]] else NULL
+
+    if (is.null(geom_data) && is.null(w_data)) {
+      cat(paste("    - WARNING: Missing geometry and W matrix for", method_name, ". Skipping.\n"))
+      next
     }
-    
-    # --- 6. Join all stats by site ---
-    # We use geom_data as the base, as it represents the definitive list of sites
-    site_summary <- geom_data %>%
-      dplyr::left_join(point_stats, by = "site") 
-      
-    # Handle sites that might have had 0 points (n_points=NA)
-    # site_summary$n_points[is.na(site_summary$n_points)] <- 0
 
-      
-    # --- 7. Apply Unit Conversions ---
-    site_summary$area <- site_summary$area_m2 / area_divisor
-    
-    # --- 8. Aggregate final metrics for the method ---
-    method_summary <- site_summary %>%
-      sf::st_drop_geometry() %>% # Drop geometry before summarizing
-      dplyr::summarise(
-        n_sites = n(),
-        min_points = min(n_points),
-        max_points = max(n_points),
-        mean_points = mean(n_points),
-        
-        min_area = min(area),
-        max_area = max(area),
-        mean_area = mean(area)
+    # 3. Point stats per site
+    point_stats <- cluster_data %>%
+      dplyr::group_by(site) %>%
+      dplyr::summarise(n_points = dplyr::n(), .groups = "drop") %>%
+      dplyr::mutate(site = as.character(site))
+
+    # 4. Area stats per site (prefer polygons if present, else effective support area from W_area)
+    if (!is.null(geom_data)) {
+      geom_tbl <- geom_data %>%
+        sf::st_drop_geometry() %>%
+        dplyr::mutate(
+          site = as.character(site),
+          area_m2 = as.numeric(sf::st_area(geom_data))
+        ) %>%
+        dplyr::select(site, area_m2)
+    } else {
+      site_ids <- if (!is.null(rownames(w_data))) rownames(w_data) else as.character(seq_len(nrow(w_data)))
+      # w_data holds area weights in km^2; convert to m^2 for consistent unit scaling
+      geom_tbl <- data.frame(
+        site = as.character(site_ids),
+        area_m2 = as.numeric(Matrix::rowSums(w_data)) * 1000000.0,
+        stringsAsFactors = FALSE
       )
-    
+    }
+
+    # 5. Join & convert units
+    site_summary <- geom_tbl %>%
+      dplyr::left_join(point_stats, by = "site") %>%
+      dplyr::mutate(area = area_m2 / area_divisor)
+
+    method_summary <- site_summary %>%
+      dplyr::summarise(
+        n_sites = dplyr::n(),
+        min_points = min(n_points, na.rm = TRUE),
+        max_points = max(n_points, na.rm = TRUE),
+        mean_points = mean(n_points, na.rm = TRUE),
+        min_area = min(area, na.rm = TRUE),
+        max_area = max(area, na.rm = TRUE),
+        mean_area = mean(area, na.rm = TRUE)
+      )
+
     method_summary$method <- method_name
-    
-    # Add to our list
     all_summaries_list[[method_name]] <- method_summary
   }
-  
-  # Combine all method summaries into one dataframe
+
   final_df <- dplyr::bind_rows(all_summaries_list)
-  
-  # Rename columns to include units
+  if (nrow(final_df) == 0L) return(final_df)
+
   colnames(final_df) <- gsub("_area", paste0("_area_", area_unit_label), colnames(final_df))
-  
-  # Reorder columns to be logical
+
   final_df <- final_df %>%
     dplyr::select(
       method,
@@ -108,12 +218,11 @@ summarize_clusterings <- function(all_clusterings, all_site_geometries, units = 
       mean_points,
       dplyr::starts_with("min_area"),
       dplyr::starts_with("max_area"),
-      dplyr::starts_with("mean_area"),
+      dplyr::starts_with("mean_area")
     )
-  
+
   return(final_df)
 }
-
 
 calculate_clustering_stats <- function(ref_df, comp_df) {
   

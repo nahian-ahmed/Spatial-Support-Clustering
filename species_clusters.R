@@ -1,16 +1,14 @@
 #######################################
 # Species Cluster-Based Experiments
-# Compares all methods on species data
-
-# February 20, 2026
+# Compares baselines and unified spatial support methods
 #######################################
 
 ###
 # 1. SETUP
 ###
 
-install_now = TRUE
-if (install_now){
+install_now <- FALSE
+if (install_now) {
   options(repos = c(CRAN = "https://cloud.r-project.org/"))
   if (!requireNamespace("devtools", quietly = FALSE)) install.packages("devtools")
   suppressMessages(devtools::install_github("anonymous97331/unmarked", ref = "main", force = TRUE))
@@ -21,6 +19,7 @@ library(dplyr)
 library(tidyr)
 library(PRROC)
 library(terra)
+library(Matrix)
 
 source(file.path("R", "utils.R"))
 source(file.path("R", "data_helpers.R"))
@@ -29,51 +28,41 @@ source(file.path("R", "model_helpers.R"))
 source(file.path("R", "analysis_helpers.R"))
 source(file.path("R", "plotting_helpers.R"))
 
-set.seed(123) 
+set.seed(123)
 
 ###
 # 2. CONFIGS
 ###
 
-
-plot_site_clusters = TRUE
-
+plot_site_clusters <- TRUE
 
 # Species list
 species_names <- c(
-  "AMCR", "AMRO", "BAEA", "BKHGRO", "BRCR", "BUTI", "CASC", "CHBCHI", 
-  "COHA", "HAFL", "HAWO", "HEWA", "MAWA", "MOQU", "NOFL", "NOOW", 
-  "OLFL", "PAFL", "PAWR", "PIWO", "REHA", "SOSP", "SPTO", "SWTH", 
+  "AMCR", "AMRO", "BAEA", "BKHGRO", "BRCR", "BUTI", "CASC", "CHBCHI",
+  "COHA", "HAFL", "HAWO", "HEWA", "MAWA", "MOQU", "NOFL", "NOOW",
+  "OLFL", "PAFL", "PAWR", "PIWO", "REHA", "SOSP", "SPTO", "SWTH",
   "WAVI", "WEPE", "WETA", "WIWA", "WRENTI", "YEBCHA", "YEWA"
 )
 
 # species_names <- c("COHA", "REHA")
+# species_names <- c("COHA")
 
 # Comparison methods
 method_names <- c(
-  "1to10", 
-  "2to10", 
-  "2to10-sameObs", 
+  "1to10",
+  "2to10",
+  "2to10-sameObs",
   "1-kmSq",
-  "lat-long", 
-  "rounded-4", 
-  "clustGeo-50-5",
-  "clustGeo-50-10",
-  "clustGeo-50-20",
-  "clustGeo-50-30",
-  "clustGeo-50-40",
-  "clustGeo-50-50",
-  "clustGeo-50-55",
-  "clustGeo-50-60",
-  "clustGeo-50-70",
-  "clustGeo-50-80",
-  "clustGeo-50-90",
-  "clustGeo-50-95",
+  "lat-long",
+  "rounded-4",
   "DBSC",
-  "BayesOptClustGeo"
+  "clustGeo",
+  "voronoiTessellations",
+  "regionGrowing",
+  "graphDiffusion"
 )
 
-# Methods to plot
+# Methods to plot (template snapshot)
 methods_to_plot <- c(
   "1to10", "2to10", "2to10-sameObs", "lat-long", "1-kmSq", "rounded-4", "DBSC"
 )
@@ -93,6 +82,7 @@ methods_to_plot_clustGeo <- c(
   "clustGeo-50-95"
 )
 
+methods_to_plot_support <- intersect(c("voronoiTessellations", "regionGrowing", "graphDiffusion"), method_names)
 
 # Covariates
 state_cov_names <- c("elevation", "TCB", "TCG", "TCW", "TCA")
@@ -102,8 +92,10 @@ obs_cov_names <- c("day_of_year", "time_observations_started", "duration_minutes
 selected_optimizer <- "nlminb"
 n_fit_repeats <- 50
 n_test_repeats <- 25
+bo_n_iter <- 9
 
-res_m <- 100 
+
+res_m <- 100
 buffer_m <- 200
 hex_m <- 100
 
@@ -112,13 +104,22 @@ PARAM_UPPER <- 10
 INIT_LOWER <- -2
 INIT_UPPER <- 2
 
+# Unified Spatial Support Fixed Hyperparameters (BO tunes kappa only)
+support_rho <- 0.5
+support_R_max <- 500
+support_B <- support_R_max
+support_gamma <- 1.0
+support_eta <- 1.0
+support_H <- NULL          # NULL -> auto floor(R_max / delta_max)
+support_connectivity <- 8L
 
-min_uniloc_points <- 2 # Options: 1, 2, 3, ...
-max_uniloc_points <- 10 # Options: 1, 3, ... 10, ... "all"
+min_uniloc_points <- 2
+max_uniloc_points <- 10
 
 # Output Directory
 output_dir <- file.path("output", "species_experiments", "clusters")
 if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
 
 ###
 # 3. PREPROCESS RASTER
@@ -126,34 +127,26 @@ if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
 
 cat("--- Pre-processing raster data... ---\n")
 
-# 1. Define CRS
 albers_crs_str <- "+proj=aea +lat_1=42 +lat_2=48 +lon_0=-122 +x_0=0 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"
 
-# 2. Load Native Raster
 state_cov_raster_raw <- terra::rast(file.path("state_covariate_raster", "state_covariates.tif"))
 terra::crs(state_cov_raster_raw) <- "+proj=longlat +datum=WGS84"
 names(state_cov_raster_raw) <- state_cov_names
 
-# 3. Project to Albers (Raw Values)
-cov_tif_albers_raw <- terra::project(state_cov_raster_raw, albers_crs_str, method="bilinear", res = res_m)
+cov_tif_albers_raw <- terra::project(state_cov_raster_raw, albers_crs_str, method = "bilinear", res = res_m)
 
-# 4. STANDARDIZE RASTER
 standardization_results <- standardize_state_covs(cov_tif_albers_raw)
 cov_tif_albers <- standardization_results$raster
 state_cov_params <- standardization_results$params
-
 names(cov_tif_albers) <- names(cov_tif_albers_raw)
 
-# 5. Area Raster
 cell_area_km2 <- (res_m / 1000) * (res_m / 1000)
 area_j_raster <- cov_tif_albers[[1]] * 0 + cell_area_km2
 names(area_j_raster) <- "area"
 
-# 6. Full Raster Covs (for occuPPM preparation)
 full_raster_covs <- as.data.frame(terra::values(cov_tif_albers))[, state_cov_names, drop = FALSE]
 full_raster_covs[is.na(full_raster_covs)] <- 0
 
-# Boundary for plotting
 boundary_shapefile_path <- file.path("state_covariate_raster", "boundary", "boundary.shp")
 
 
@@ -164,21 +157,19 @@ cat("\n###############################################\n")
 cat("VERIFYING DATA CONSISTENCY ACROSS SPECIES\n")
 cat("###############################################\n")
 
-# Helper to pull checklist IDs for a species/year without doing full processing
 get_checklist_ids <- function(sp_name, year) {
-    filename <- paste0(sp_name, "_zf_filtered_region_", year, ".csv")
-    fpath <- file.path("checklist_data", "species", sp_name, filename)
-    if (!file.exists(fpath)) stop(paste("File not found:", fpath))
-    
-    df <- read.delim(fpath, sep = ",", header = TRUE)
-    # Apply exactly the same filters as prepare_train/test_data
-    df <- df[!is.na(df$duration_minutes),]
-    if (year == 2017) {
-        df <- df[df$observation_date >= "2017-05-15" & df$observation_date <= "2017-07-09",]
-    } else {
-        df <- df[df$observation_date >= "2018-05-15" & df$observation_date <= "2018-07-09",]
-    }
-    return(sort(df$checklist_id))
+  filename <- paste0(sp_name, "_zf_filtered_region_", year, ".csv")
+  fpath <- file.path("checklist_data", "species", sp_name, filename)
+  if (!file.exists(fpath)) stop(paste("File not found:", fpath))
+
+  df <- read.delim(fpath, sep = ",", header = TRUE)
+  df <- df[!is.na(df$duration_minutes), ]
+  if (year == 2017) {
+    df <- df[df$observation_date >= "2017-05-15" & df$observation_date <= "2017-07-09", ]
+  } else {
+    df <- df[df$observation_date >= "2018-05-15" & df$observation_date <= "2018-07-09", ]
+  }
+  return(sort(df$checklist_id))
 }
 
 cat("Reading reference IDs from first species:", species_names[1], "\n")
@@ -187,11 +178,11 @@ ref_test_ids <- get_checklist_ids(species_names[1], 2018)
 
 cat("Checking all other species...\n")
 for (sp in species_names[-1]) {
-    cur_train <- get_checklist_ids(sp, 2017)
-    cur_test <- get_checklist_ids(sp, 2018)
-    
-    if (!identical(ref_train_ids, cur_train)) stop(paste("Train Checklist IDs do not match for", sp))
-    if (!identical(ref_test_ids, cur_test)) stop(paste("Test Checklist IDs do not match for", sp))
+  cur_train <- get_checklist_ids(sp, 2017)
+  cur_test <- get_checklist_ids(sp, 2018)
+
+  if (!identical(ref_train_ids, cur_train)) stop(paste("Train Checklist IDs do not match for", sp))
+  if (!identical(ref_test_ids, cur_test)) stop(paste("Test Checklist IDs do not match for", sp))
 }
 cat("SUCCESS: All species share identical checklist_ids for Train (2017) and Test (2018) sets.\n")
 
@@ -209,197 +200,254 @@ template_species <- species_names[1]
 # === 5.1 DATA PREPARATION (Template) ===
 cat("--- Preparing Master Train/Test Data Structures ---\n")
 
-# This creates the "skeleton" dataframe with correct environmental covariates and rows.
-# The 'species_observed' column here will be overwritten in the loop, but used for initial clustering.
 train_data_res <- prepare_train_data(
-    state_covs = state_cov_names, 
-    obs_covs = obs_cov_names, 
-    cov_tif = cov_tif_albers_raw, 
-    state_standardization_params = state_cov_params,
-    placeholder_spec_name = template_species
+  state_covs = state_cov_names,
+  obs_covs = obs_cov_names,
+  cov_tif = cov_tif_albers_raw,
+  state_standardization_params = state_cov_params,
+  placeholder_spec_name = template_species
 )
 
 master_train_df <- train_data_res$train_df
 full_standardization_params <- train_data_res$standardization_params
 
 master_test_df <- prepare_test_data(
-    state_covs = state_cov_names, 
-    obs_covs = obs_cov_names, 
-    cov_tif = cov_tif_albers_raw, 
-    standardization_params = full_standardization_params,
-    placeholder_spec_name = template_species
+  state_covs = state_cov_names,
+  obs_covs = obs_cov_names,
+  cov_tif = cov_tif_albers_raw,
+  standardization_params = full_standardization_params,
+  placeholder_spec_name = template_species
 )
-# === 5.2 CLUSTERING (Modified for Option ii) ===
-cat("--- Computing clusterings ---\n")
 
-# 1. Define the sets of methods
+# === 5.2 CLUSTERING (Baselines + Filtered Input) ===
+cat("--- Computing baseline clusterings ---\n")
 
-# ONLY keep methods here that MUST see singletons (1 obs/site)
 baseline_methods <- c("1to10", "lat-long")
-
-# ALL methods that should compare the "2-to-10" filtered dataset
 spatial_methods <- c(
-  "2to10",              
-  "2to10-sameObs",      
-  "1-kmSq",             
-  "rounded-4",          
-  "DBSC" 
-  # "BayesOptClustGeo"
+  "2to10",
+  "2to10-sameObs",
+  "1-kmSq",
+  "rounded-4",
+  "DBSC",
+  grep("^clustGeo-", method_names, value = TRUE)
 )
 
-# Add the specific parameter versions if they exist in 'method_names' list
-spatial_methods <- c(spatial_methods, 
-                     grep("clustGeo-", method_names, value = TRUE))
-
-# Intersect with what the user actually requested in 'method_names'
 baseline_run_list <- intersect(method_names, baseline_methods)
-spatial_run_list  <- intersect(method_names, spatial_methods)
+spatial_run_list <- intersect(method_names, spatial_methods)
 
-# 2. Create the "Option (ii)" Dataset
-# Logic: Keep only locations with >= 2 visits, then downsample to max 10.
 cat("--- Creating Filtered Input for Spatial Clustering (Min 2, Max 10 per Loc) ---\n")
 
 train_df_spatial_input <- master_train_df %>%
   group_by(locality_id) %>%
-  filter(n() >= min_uniloc_points) %>%       # STEP A: Remove single-visit locations
-  slice_sample(n = max_uniloc_points) %>%   # STEP B: Downsample to max 10 (like 2to10)
+  filter(n() >= min_uniloc_points) %>%
+  slice_sample(n = max_uniloc_points) %>%
   ungroup()
 
-# 3. Run Clustering in Two Batches
-
-# Batch A: Baselines (Run on FULL data)
-# (Note: '2to10' handles its own filtering inside auk, so we give it everything)
 results_baseline <- get_clusterings(baseline_run_list, master_train_df, state_cov_names, NULL)
-
-# Batch B: Spatial Methods (Run on FILTERED data)
-# Since inputs have >=2 obs, all resulting clusters will have >=2 obs.
-results_spatial  <- get_clusterings(spatial_run_list, train_df_spatial_input, state_cov_names, NULL)
-
-# 4. Combine Results
+results_spatial <- get_clusterings(spatial_run_list, train_df_spatial_input, state_cov_names, NULL)
 all_clusterings <- c(results_baseline, results_spatial)
 
-cat("--- Computing initial site geometries ---\n")
+cat("--- Computing initial site geometries (legacy methods) ---\n")
 all_site_geometries <- list()
 
-for (method_name in method_names) {
-    # Retrieve the raw output from get_clusterings
-    cluster_obj <- all_clusterings[[method_name]]
-    
-    # Extract dataframe if wrapped in a list
-    if (is.list(cluster_obj) && "result_df" %in% names(cluster_obj)) {
-        cluster_df <- cluster_obj$result_df
-    } else {
-        cluster_df <- cluster_obj
-    }
-    
-    if (!is.null(cluster_df)) {
-        all_site_geometries[[method_name]] <- create_site_geometries(cluster_df, cov_tif_albers, buffer_m, method_name)
-    }
+for (method_name in names(all_clusterings)) {
+  cluster_obj <- all_clusterings[[method_name]]
+  cluster_df <- if (is.list(cluster_obj) && "result_df" %in% names(cluster_obj)) {
+    cluster_obj$result_df
+  } else {
+    cluster_obj
+  }
+
+  if (!is.null(cluster_df)) {
+    all_site_geometries[[method_name]] <- create_site_geometries(cluster_df, cov_tif_albers, buffer_m, method_name)
+  }
 }
 
-# Record Stats PRE Split
 cat("--- Summarizing Stats PRE ---\n")
 all_clustering_stats_pre <- list()
 stats_pre <- summarize_clusterings(all_clusterings, all_site_geometries, units = "km")
-stats_pre$species <- "GLOBAL_TEMPLATE" # Marked as template
-all_clustering_stats_pre[[1]] <- stats_pre
+if (nrow(stats_pre) > 0L) {
+  stats_pre$species <- "GLOBAL_TEMPLATE"
+  all_clustering_stats_pre[[1]] <- stats_pre
+}
 
-# # --- PLOTTING PRE-SPLIT ---
-if (plot_site_clusters){
+if (plot_site_clusters) {
   cat("--- Plotting sites (PRE-SPLIT) ---\n")
-  plot_sites(
+  if (any(methods_to_plot %in% names(all_clusterings))) {
+    plot_sites(
       base_train_df = master_train_df,
       all_clusterings = all_clusterings,
       all_site_geometries = all_site_geometries,
-      elevation_raster = cov_tif_albers_raw, 
-      methods_to_plot = methods_to_plot,
+      elevation_raster = cov_tif_albers_raw,
+      methods_to_plot = intersect(methods_to_plot, names(all_clusterings)),
       boundary_shp_path = boundary_shapefile_path,
       output_path = file.path(output_dir, "sites_PRE.png"),
       cluster_labels = TRUE
-  )
-  plot_sites(
+    )
+  }
+  if (any(methods_to_plot_clustGeo %in% names(all_clusterings))) {
+    plot_sites(
       base_train_df = master_train_df,
       all_clusterings = all_clusterings,
       all_site_geometries = all_site_geometries,
-      elevation_raster = cov_tif_albers_raw, 
-      methods_to_plot = methods_to_plot_clustGeo,
+      elevation_raster = cov_tif_albers_raw,
+      methods_to_plot = intersect(methods_to_plot_clustGeo, names(all_clusterings)),
       boundary_shp_path = boundary_shapefile_path,
       output_path = file.path(output_dir, "sites_clustGeo_PRE.png"),
       cluster_labels = TRUE
-  )
+    )
+  }
 }
 
-
-# === 5.3 SPLIT DISJOINT SITES ===
+# === 5.3 SPLIT DISJOINT SITES (Legacy Methods Only) ===
 cat("--- Splitting disjoint geometries ---\n")
 for (method_name in names(all_site_geometries)) {
-    curr_geoms <- all_site_geometries[[method_name]]
-    curr_data_obj <- all_clusterings[[method_name]]
-    
-    is_list_obj <- is.list(curr_data_obj) && "result_df" %in% names(curr_data_obj)
-    curr_data <- if(is_list_obj) curr_data_obj$result_df else curr_data_obj
-    
-    split_res <- disjoint_site_geometries(curr_geoms, curr_data)
-    all_site_geometries[[method_name]] <- split_res$geoms
-    
-    if (is_list_obj) {
-        all_clusterings[[method_name]]$result_df <- split_res$data
-    } else {
-        all_clusterings[[method_name]] <- split_res$data
-    }
+  curr_geoms <- all_site_geometries[[method_name]]
+  curr_data_obj <- all_clusterings[[method_name]]
+
+  is_list_obj <- is.list(curr_data_obj) && "result_df" %in% names(curr_data_obj)
+  curr_data <- if (is_list_obj) curr_data_obj$result_df else curr_data_obj
+
+  split_res <- disjoint_site_geometries(curr_geoms, curr_data)
+  all_site_geometries[[method_name]] <- split_res$geoms
+
+  if (is_list_obj) {
+    all_clusterings[[method_name]]$result_df <- split_res$data
+  } else {
+    all_clusterings[[method_name]] <- split_res$data
+  }
 }
 
-# Record Stats POST Split
 cat("--- Summarizing Stats POST ---\n")
 all_clustering_stats_post <- list()
 stats_post <- summarize_clusterings(all_clusterings, all_site_geometries, units = "km")
-stats_post$species <- "GLOBAL_TEMPLATE"
-all_clustering_stats_post[[1]] <- stats_post
+if (nrow(stats_post) > 0L) {
+  stats_post$species <- "GLOBAL_TEMPLATE"
+  all_clustering_stats_post[[1]] <- stats_post
+}
 
-# --- PLOTTING POST-SPLIT (Run Once) ---
-if (plot_site_clusters){
+if (plot_site_clusters) {
   cat("--- Plotting sites (POST-SPLIT) ---\n")
-  plot_sites(
+  if (any(methods_to_plot %in% names(all_clusterings))) {
+    plot_sites(
       base_train_df = master_train_df,
       all_clusterings = all_clusterings,
       all_site_geometries = all_site_geometries,
-      elevation_raster = cov_tif_albers_raw, 
-      methods_to_plot = methods_to_plot,
+      elevation_raster = cov_tif_albers_raw,
+      methods_to_plot = intersect(methods_to_plot, names(all_clusterings)),
       boundary_shp_path = boundary_shapefile_path,
       output_path = file.path(output_dir, "sites_POST.png"),
       cluster_labels = TRUE
-  )
-  plot_sites(
+    )
+  }
+  if (any(methods_to_plot_clustGeo %in% names(all_clusterings))) {
+    plot_sites(
       base_train_df = master_train_df,
       all_clusterings = all_clusterings,
       all_site_geometries = all_site_geometries,
-      elevation_raster = cov_tif_albers_raw, 
-      methods_to_plot = methods_to_plot_clustGeo,
+      elevation_raster = cov_tif_albers_raw,
+      methods_to_plot = intersect(methods_to_plot_clustGeo, names(all_clusterings)),
       boundary_shp_path = boundary_shapefile_path,
       output_path = file.path(output_dir, "sites_clustGeo_POST.png"),
       cluster_labels = TRUE
-  )
+    )
+  }
 }
-# === 5.4 W MATRICES ===
+
+# === 5.4 W MATRICES (Legacy Methods) ===
 cat("--- Generating W matrices ---\n")
 all_w_matrices <- list()
 for (m_name in names(all_site_geometries)) {
-    if (!is.null(all_site_geometries[[m_name]])) {
-        all_w_matrices[[m_name]] <- generate_overlap_matrix(all_site_geometries[[m_name]], cov_tif_albers)
-    }
+  if (!is.null(all_site_geometries[[m_name]])) {
+    all_w_matrices[[m_name]] <- generate_overlap_matrix(all_site_geometries[[m_name]], cov_tif_albers)
+  }
 }
 
-# === 5.5 TEST SPATIAL STRUCTURES ===
+# === 5.4b PRECOMPUTE UNIFIED SPATIAL SUPPORT ATOMIC SUPPORTS & MERGE TREES ===
+support_cache <- list()
+if (length(methods_to_plot_support) > 0L) {
+  cat("\n--- Precomputing unified spatial support caches (atomic supports + merge trees) ---\n")
+  support_cache <- build_support_merge_cache(
+    method_names = methods_to_plot_support,
+    checklists_df = train_df_spatial_input,
+    cov_raster = cov_tif_albers,
+    state_covs = state_cov_names,
+    rho = support_rho,
+    R_max = support_R_max,
+    B = support_B,
+    gamma = support_gamma,
+    eta = support_eta,
+    H = support_H,
+    connectivity = support_connectivity,
+    verify = TRUE
+  )
+
+  # Optional visual diagnostic snapshot at kappa = 80 across the three new methods
+  if (plot_site_clusters) {
+    cat("--- Plotting unified spatial support snapshot (kappa = 80) ---\n")
+    snap_clusts <- list()
+    snap_geoms <- list()
+    snap_ws <- list()
+
+    for (m_name in names(support_cache)) {
+      cut50 <- cut_merge_tree(
+        merge_tree = support_cache[[m_name]]$tree,
+        atomic_res = support_cache[[m_name]]$atomic,
+        kappa = 80,
+        cov_raster = cov_tif_albers,
+        rebuild_geoms = (m_name != "graphDiffusion")
+      )
+      snap_clusts[[m_name]] <- cut50$data
+      snap_geoms[[m_name]] <- cut50$geoms
+      snap_ws[[m_name]] <- scale_support_to_area(cut50$W, cov_tif_albers)
+    }
+
+    plot_sites(
+      base_train_df = master_train_df,
+      all_clusterings = snap_clusts,
+      all_site_geometries = snap_geoms,
+      elevation_raster = cov_tif_albers_raw,
+      methods_to_plot = names(snap_clusts),
+      boundary_shp_path = boundary_shapefile_path,
+      output_path = file.path(output_dir, "sites_support_kappa80.png"),
+      cluster_labels = TRUE,
+      all_w_matrices = snap_ws,
+      ncol = 3L
+    )
+    rm(snap_clusts, snap_geoms, snap_ws)
+    gc()
+  }
+}
+
+# === 5.5 TEST & VALIDATION SPATIAL STRUCTURES (Precomputed ONCE) ===
 cat("--- Preparing Test Structures ---\n")
 test_structures <- prepare_test_spatial_structures(
-    test_df = master_test_df,
+  test_df = master_test_df,
+  albers_crs = albers_crs_str,
+  buffer_m = buffer_m,
+  cov_raster_albers = cov_tif_albers,
+  area_raster = area_j_raster
+)
+master_test_df_ready <- test_structures$test_df
+w_matrix_test <- test_structures$w_matrix
+
+# Precompute BO validation spatial structures ONCE (shared across all species & BO methods)
+has_bo_method <- ("clustGeo" %in% method_names) || any(vapply(method_names, is_support_method, logical(1)))
+master_val_df_ready <- NULL
+if (has_bo_method) {
+  cat("--- Preparing Shared BO Validation Spatial Structures ---\n")
+  master_val_df <- master_train_df %>%
+    dplyr::filter(!checklist_id %in% train_df_spatial_input$checklist_id)
+
+  val_structures <- prepare_test_spatial_structures(
+    test_df = master_val_df,
     albers_crs = albers_crs_str,
     buffer_m = buffer_m,
     cov_raster_albers = cov_tif_albers,
     area_raster = area_j_raster
-)
-master_test_df_ready <- test_structures$test_df
-w_matrix_test <- test_structures$w_matrix
+  )
+  master_val_df_ready <- val_structures$test_df
+}
 
 
 ###
@@ -409,226 +457,266 @@ w_matrix_test <- test_structures$w_matrix
 all_param_results <- list()
 all_pred_results <- list()
 all_bayesopt_history <- list()
+all_support_bo_history <- list()
+all_bo_clustering_stats <- list()
 
-# Helper to load simple observation data
 get_species_obs_df <- function(sp_name, year) {
-    filename <- paste0(sp_name, "_zf_filtered_region_", year, ".csv")
-    fpath <- file.path("checklist_data", "species", sp_name, filename)
-    df <- read.delim(fpath, sep = ",", header = TRUE)
-    # Apply filters
-    df <- df[!is.na(df$duration_minutes),]
-    if (year == 2017) {
-        df <- df[df$observation_date >= "2017-05-15" & df$observation_date <= "2017-07-09",]
-    } else {
-        df <- df[df$observation_date >= "2018-05-15" & df$observation_date <= "2018-07-09",]
-    }
-    # Return minimal DF for joining
-    return(df[, c("checklist_id", "species_observed")])
+  filename <- paste0(sp_name, "_zf_filtered_region_", year, ".csv")
+  fpath <- file.path("checklist_data", "species", sp_name, filename)
+  df <- read.delim(fpath, sep = ",", header = TRUE)
+  df <- df[!is.na(df$duration_minutes), ]
+  if (year == 2017) {
+    df <- df[df$observation_date >= "2017-05-15" & df$observation_date <= "2017-07-09", ]
+  } else {
+    df <- df[df$observation_date >= "2018-05-15" & df$observation_date <= "2018-07-09", ]
+  }
+  return(df[, c("checklist_id", "species_observed")])
 }
+
+obs_formula <- as.formula(paste("~", paste(obs_cov_names, collapse = " + ")))
+state_formula <- as.formula(paste("~", paste(state_cov_names, collapse = " + ")))
 
 cat("\n###############################################\n")
 cat("STARTING SPECIES MODEL FITTING LOOP\n")
 cat("###############################################\n")
 
 for (species_name in species_names) {
-  
+
   cat(sprintf("\n>>> PROCESSING SPECIES: %s\n", species_name))
 
   # --- Update Train Data ---
-  # Load fresh obs for this species
   spec_train_obs <- get_species_obs_df(species_name, 2017)
-  
-  # Update master_train_df by joining on checklist_id
-  # We use inner_join to be safe, but we know IDs match. 
-  # We select only the columns we need to replace to avoid duplicate column names.
   current_train_df <- master_train_df
-  
-  # Remove the old 'species_observed' (from template or previous loop)
   current_train_df$species_observed <- NULL
-  
-  # Join new obs
   current_train_df <- inner_join(current_train_df, spec_train_obs, by = "checklist_id")
-  
-  
+
+  # --- Update Shared BO Spatial Input & Validation Data ---
+  current_spatial_input <- NULL
+  current_val_df_ready <- NULL
+  if (has_bo_method) {
+    current_spatial_input <- train_df_spatial_input %>%
+      select(-any_of("species_observed")) %>%
+      inner_join(spec_train_obs, by = "checklist_id")
+
+    current_val_df_ready <- master_val_df_ready %>%
+      select(-any_of("species_observed")) %>%
+      inner_join(spec_train_obs, by = "checklist_id")
+  }
+
   # --- Update Test Data ---
   spec_test_obs <- get_species_obs_df(species_name, 2018)
   current_test_df <- master_test_df_ready
   current_test_df$species_observed <- NULL
   current_test_df <- inner_join(current_test_df, spec_test_obs, by = "checklist_id")
-  
-  
+
   cat(sprintf("Training Points: %d; Test Points: %d\n", nrow(spec_train_obs), nrow(spec_test_obs)))
 
-  # --- Regenerate Test Splits (Fast) ---
-  # Test splits are just subsamples of rows. We must regenerate them because
-  # the 'species_observed' column in the source (current_test_df) has changed.
+  # --- Regenerate Test Splits ---
   test_splits_list <- list()
   for (r in 1:n_test_repeats) {
-    test_splits_list[[r]] <- spatial_subsample_dataset(current_test_df, hex_m/1000, r)
+    test_splits_list[[r]] <- spatial_subsample_dataset(current_test_df, hex_m / 1000, r)
   }
 
-  
   # --- FIT MODELS ---
   for (method_name in method_names) {
-  
+
     cat(sprintf("  - Method: %s... ", method_name))
 
-    if (method_name == "BayesOptClustGeo") {
-      cat("  Optimizing number of clusters... ")
-      
-      # 1. Prepare Data
-      current_spatial_input <- train_df_spatial_input %>%
-          select(-any_of("species_observed")) %>%
-          inner_join(spec_train_obs, by = "checklist_id")
+    clust_df <- NULL
+    w_matrix <- NULL
 
-      validation_df <- current_train_df %>%
-          filter(!checklist_id %in% current_spatial_input$checklist_id)
+    if (method_name == "clustGeo") {
+      cat("  Optimizing kappa... ")
 
-      # 2. Run Optimization
       opt_result_list <- bayesianOptimizedClustGeo(
-          train_data = current_spatial_input,
-          validation_data = validation_df,
-          state_covs = state_cov_names,
-          obs_covs = obs_cov_names,
-          cov_tif_albers = cov_tif_albers,
-          albers_crs = albers_crs_str,
-          area_raster = area_j_raster,
-          buffer_m = buffer_m,
-          hex_m = hex_m,
-          n_iter = 9, 
-          n_reps = n_fit_repeats,
-          stable_reps = n_fit_repeats,
-          lower = PARAM_LOWER,
-          upper = PARAM_UPPER,
-          init_lower = INIT_LOWER,
-          init_upper = INIT_UPPER
+        train_data = current_spatial_input,
+        validation_data = NULL,
+        state_covs = state_cov_names,
+        obs_covs = obs_cov_names,
+        cov_tif_albers = cov_tif_albers,
+        albers_crs = albers_crs_str,
+        area_raster = area_j_raster,
+        buffer_m = buffer_m,
+        hex_m = hex_m,
+        n_iter = bo_n_iter,
+        n_reps = n_fit_repeats,
+        stable_reps = n_fit_repeats,
+        lower = PARAM_LOWER,
+        upper = PARAM_UPPER,
+        init_lower = INIT_LOWER,
+        init_upper = INIT_UPPER,
+        validation_df_ready = current_val_df_ready,
+        full_raster_covs = full_raster_covs
       )
-      
-      # Extract the full history (Round, kappa, Value)
+
       history_df <- opt_result_list$Optimization$History
-      
-      # UPDATE: Add 'rho' manually because it's no longer in the optimization object
       history_df$rho <- 0.5
       history_df$species <- species_name
-      
-      # Rename 'Value' to 'AUC'
       colnames(history_df)[colnames(history_df) == "Value"] <- "AUC"
-      
-      # Ensure column order matches CSV preference
       history_df <- history_df[, c("species", "Round", "rho", "kappa", "AUC")]
-      
-      # Store in global list
       all_bayesopt_history[[length(all_bayesopt_history) + 1]] <- history_df
 
-      # Extract Params for logging
-      # UPDATE: Set best_rho manually, get kappa from result
       best_rho <- 0.5
-      best_kappa <- opt_result_list$Optimization$Best_Par["kappa"]
+      best_kappa <- as.numeric(opt_result_list$Optimization$Best_Par["kappa"])
       cat(sprintf("[Rho: %.2f, Kappa: %.2f] ", best_rho, best_kappa))
-      
-      # 3. Retrieve Final Clusters directly
+
       site_lookup <- opt_result_list$Final_Site_Map
-      
-      # Rename 'site_id' to 'site'
-      # site_lookup <- dplyr::rename(site_lookup, site = site_id)
-      
-      # 4. Map back
       clust_df <- left_join(current_spatial_input, site_lookup, by = "locality_id")
-      
-      global_clust_obj <- clust_df 
-      
-      # 5. Generate W Matrix
+
       current_geoms <- create_site_geometries(clust_df, cov_tif_albers, buffer_m, "BayesOpt_Temp")
       split_res <- disjoint_site_geometries(current_geoms, clust_df)
       current_geoms <- split_res$geoms
-      clust_df <- split_res$data 
-      
+      clust_df <- split_res$data
+
       w_matrix <- generate_overlap_matrix(current_geoms, cov_tif_albers)
-        
+
+      bo_stat <- summarize_clusterings(
+        all_clusterings = setNames(list(clust_df), method_name),
+        all_site_geometries = setNames(list(current_geoms), method_name),
+        units = "km"
+      )
+      if (nrow(bo_stat) > 0L) {
+        bo_stat$species <- species_name
+        all_bo_clustering_stats[[length(all_bo_clustering_stats) + 1]] <- bo_stat
+      }
+      rm(current_geoms, split_res)
+
+    } else if (is_support_method(method_name)) {
+      cat("  Optimizing kappa... ")
+
+      cached <- support_cache[[method_name]]
+
+      opt_res <- bayesianOptimizedSupport(
+        method = method_name,
+        train_data = current_spatial_input,
+        validation_data = NULL,
+        state_covs = state_cov_names,
+        obs_covs = obs_cov_names,
+        cov_tif_albers = cov_tif_albers,
+        albers_crs = albers_crs_str,
+        area_raster = area_j_raster,
+        rho = support_rho,
+        R_max = support_R_max,
+        B = support_B,
+        gamma = support_gamma,
+        eta = support_eta,
+        H = support_H,
+        connectivity = support_connectivity,
+        atomic_res = cached$atomic,
+        merge_tree = cached$tree,
+        validation_df_ready = current_val_df_ready,
+        full_raster_covs = full_raster_covs,
+        buffer_m = buffer_m,
+        hex_m = hex_m,
+        n_iter = bo_n_iter,
+        n_reps = n_fit_repeats,
+        stable_reps = n_fit_repeats,
+        lower = PARAM_LOWER,
+        upper = PARAM_UPPER,
+        init_lower = INIT_LOWER,
+        init_upper = INIT_UPPER,
+        rebuild_final_geoms = FALSE
+      )
+
+      hist_df <- opt_res$History
+      hist_df$species <- species_name
+      hist_df$method <- method_name
+      hist_df$R_max <- opt_res$Params$R_max
+      hist_df$B <- opt_res$Params$B
+      hist_df$gamma <- opt_res$Params$gamma
+      hist_df$eta <- opt_res$Params$eta
+      hist_df$H <- opt_res$Params$H
+      hist_df <- hist_df[, c("species", "method", "Round", "rho", "kappa", "M_achieved", "AUC", "R_max", "B", "gamma", "eta", "H")]
+      all_support_bo_history[[length(all_support_bo_history) + 1]] <- hist_df
+
+      final_res <- opt_res$Final_Result
+      clust_df <- final_res$data
+      w_matrix <- final_res$W_area
+
+      cat(sprintf("[Rho: %.2f, Kappa: %.2f, M: %d] ",
+                  support_rho, opt_res$Best_Kappa, nrow(w_matrix)))
+
+      bo_stat <- summarize_clusterings(
+        all_clusterings = setNames(list(clust_df), method_name),
+        all_site_geometries = NULL,
+        units = "km",
+        all_w_matrices = setNames(list(w_matrix), method_name)
+      )
+      if (nrow(bo_stat) > 0L) {
+        bo_stat$species <- species_name
+        all_bo_clustering_stats[[length(all_bo_clustering_stats) + 1]] <- bo_stat
+      }
+      rm(opt_res, final_res)
+
     } else {
-      # [STANDARD LOGIC] for all other methods
       global_clust_obj <- all_clusterings[[method_name]]
-      
-      # ... (rest of standard logic to extract clust_df) ...
       if (is.list(global_clust_obj) && "result_df" %in% names(global_clust_obj)) {
         clust_df <- global_clust_obj$result_df
       } else {
         clust_df <- global_clust_obj
       }
-      
-      # Ensure species obs are updated
-      if(!is.null(clust_df)) {
-            clust_df$species_observed <- NULL
-            clust_df <- inner_join(clust_df, spec_train_obs, by = "checklist_id")
+
+      if (!is.null(clust_df)) {
+        clust_df$species_observed <- NULL
+        clust_df <- inner_join(clust_df, spec_train_obs, by = "checklist_id")
       }
 
       w_matrix <- all_w_matrices[[method_name]]
     }
 
-    # # 2. Retrieve W Matrix
-    # w_matrix <- all_w_matrices[[method_name]]
-    
-    if (is.null(w_matrix)) {
-       cat("Skipping (No W matrix)\n"); next
+    if (is.null(w_matrix) || is.null(clust_df)) {
+      cat("Skipping (No W matrix or cluster data)\n")
+      next
     }
-    
-    # 3. Prepare UMF
-    # prepare_occuPPM_data uses 'current_train_df' (base) and 'clust_df' (sites).
+
+    # --- Prepare UMF & Fit occuPPM ---
     umf <- prepare_occuPPM_data(current_train_df, clust_df, w_matrix, obs_cov_names, full_raster_covs)
-    
-    obs_formula <- as.formula(paste("~", paste(obs_cov_names, collapse = " + ")))
-    state_formula <- as.formula(paste("~", paste(state_cov_names, collapse = " + ")))
-    
-    # 4. Fit Model
+
     fm <- fit_occuPPM_model(
       umf, state_formula, obs_formula,
       n_reps = n_fit_repeats, stable_reps = n_fit_repeats,
       optimizer = selected_optimizer, lower = PARAM_LOWER, upper = PARAM_UPPER,
       init_lower = INIT_LOWER, init_upper = INIT_UPPER
     )
-    
+
     if (is.null(fm)) {
       cat("FAILED.\n")
+      rm(umf)
+      gc()
       next
     }
-    
-    # 5. Save Parameters
-    est_alphas <- coef(fm, 'det')   
-    est_betas <- coef(fm, 'state')  
-    
+
+    # --- Save Parameters ---
+    est_alphas <- coef(fm, "det")
+    est_betas <- coef(fm, "state")
+
     state_col_names <- c("state_intercept", state_cov_names)
-    obs_col_names   <- c("obs_intercept", obs_cov_names)
-    
+    obs_col_names <- c("obs_intercept", obs_cov_names)
+
     param_row <- data.frame(
       species = species_name,
       method = method_name,
       nll = fm@negLogLike,
       convergence = 0
     )
-    
-    for(i in seq_along(state_col_names)) param_row[[state_col_names[i]]] <- est_betas[i]
-    for(i in seq_along(obs_col_names)) param_row[[obs_col_names[i]]] <- est_alphas[i]
-    
+    for (i in seq_along(state_col_names)) param_row[[state_col_names[i]]] <- est_betas[i]
+    for (i in seq_along(obs_col_names)) param_row[[obs_col_names[i]]] <- est_alphas[i]
+
     all_param_results[[length(all_param_results) + 1]] <- param_row
-    
-    
-    # 6. Predict & Test
-    # (Uses the pre-generated test_splits_list which now contains current species data)
-    auc_list <- c()
-    auprc_list <- c()
-    
+
+    # --- Predict & Test ---
     for (repeat_num in 1:n_test_repeats) {
       test_df <- test_splits_list[[repeat_num]]
-      
+
       X_state <- model.matrix(state_formula, data = test_df)
       X_obs <- model.matrix(obs_formula, data = test_df)
-      
+
       pred_psi <- 1 - exp(-(exp(X_state %*% est_betas) * test_df$area_j))
       pred_det <- plogis(X_obs %*% est_alphas)
-      pred_obs_prob <- pred_psi * pred_det 
-      
+      pred_obs_prob <- pred_psi * pred_det
+
       metrics <- calculate_classification_metrics(pred_obs_prob, test_df$species_observed)
-      
+
       all_pred_results[[length(all_pred_results) + 1]] <- data.frame(
         species = species_name,
         method = method_name,
@@ -637,37 +725,44 @@ for (species_name in species_names) {
         auprc = metrics$auprc
       )
     }
-    
+
     cat("Done.\n")
-    
-    # Memory Cleanup (per method)
+
     rm(umf, fm)
     gc()
-    
+
   } # End Method Loop
-  
-  # Memory Cleanup (per species)
-  rm(test_splits_list, current_train_df, current_test_df, spec_train_obs, spec_test_obs)
+
+  rm(test_splits_list, current_train_df, current_test_df, spec_train_obs, spec_test_obs,
+     current_spatial_input, current_val_df_ready)
   gc()
-  
+
 } # End Species Loop
 
 # Save Final Results
 write.csv(dplyr::bind_rows(all_param_results), file.path(output_dir, "estimated_parameters.csv"), row.names = FALSE)
 write.csv(dplyr::bind_rows(all_pred_results), file.path(output_dir, "predictive_performance.csv"), row.names = FALSE)
-write.csv(dplyr::bind_rows(all_clustering_stats_pre), file.path(output_dir, "clustering_stats_PRE.csv"), row.names = FALSE)
-write.csv(dplyr::bind_rows(all_clustering_stats_post), file.path(output_dir, "clustering_stats_POST.csv"), row.names = FALSE)
+if (length(all_clustering_stats_pre) > 0L) {
+  write.csv(dplyr::bind_rows(all_clustering_stats_pre), file.path(output_dir, "clustering_stats_PRE.csv"), row.names = FALSE)
+}
+if (length(all_clustering_stats_post) > 0L) {
+  write.csv(dplyr::bind_rows(all_clustering_stats_post), file.path(output_dir, "clustering_stats_POST.csv"), row.names = FALSE)
+}
+if (length(all_bo_clustering_stats) > 0L) {
+  write.csv(dplyr::bind_rows(all_bo_clustering_stats), file.path(output_dir, "bo_clustering_stats.csv"), row.names = FALSE)
+}
 
-
-# Save Full BayesOpt History
-if (length(all_bayesopt_history) > 0) {
-  # Combine all species histories
+# Save BayesOptClustGeo History (original schema preserved)
+if (length(all_bayesopt_history) > 0L) {
   full_history_df <- dplyr::bind_rows(all_bayesopt_history)
-  
-  # Reorder columns to user preference: species, Round, rho, kappa, AUC
   full_history_df <- full_history_df[, c("species", "Round", "rho", "kappa", "AUC")]
-  
-  write.csv(full_history_df, file.path(output_dir, "BayesOptClustGeo_params.csv"), row.names = FALSE)
+  write.csv(full_history_df, file.path(output_dir, "clustGeo_params.csv"), row.names = FALSE)
+}
+
+# Save Unified Spatial Support BO History (voronoi, regionGrowing, graphDiffusion)
+if (length(all_support_bo_history) > 0L) {
+  full_support_hist <- dplyr::bind_rows(all_support_bo_history)
+  write.csv(full_support_hist, file.path(output_dir, "BayesOptSupport_params.csv"), row.names = FALSE)
 }
 
 cat("Done.\n")
