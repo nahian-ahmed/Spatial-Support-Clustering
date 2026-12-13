@@ -499,6 +499,73 @@ if (file.exists(support_bo_file)) {
 
   ggsave(file.path(output_plot_dir, "kappa_support_methods.png"), plot = p_kappa_support, width = 7, height = 6, dpi = 300)
   cat("Unified spatial support kappa plot saved (kappa_support_methods.png).\n")
+
+  # Optimal R_max by method and by ecological Home Range
+  if ("R_max" %in% names(support_best)) {
+    support_traits <- support_best %>%
+      left_join(species_map %>% select(Species, Abbreviation, Home.Range, territory.size),
+                by = c("species" = "Abbreviation")) %>%
+      mutate(
+        Home.Range = factor(recode(Home.Range, "s" = "Small", "m" = "Medium", "l" = "Large"),
+                            levels = c("Small", "Medium", "Large")),
+        method = factor(method, levels = intersect(c("voronoiTessellations", "regionGrowing", "graphDiffusion"), unique(method)))
+      )
+
+    p_rmax <- ggplot(support_traits, aes(x = method, y = R_max, fill = method)) +
+      geom_boxplot(alpha = 0.8, outlier.shape = NA) +
+      geom_jitter(width = 0.15, size = 1.8, shape = 21, color = "black", alpha = 0.8) +
+      scale_y_log10(breaks = c(150, 250, 400, 650, 1000, 1600, 2500)) +
+      scale_fill_manual(values = colors, drop = TRUE) +
+      theme_classic() +
+      labs(x = "Algorithm", y = "Optimal Spatial Reach R_max (m, log scale)") +
+      theme(axis.text.x = element_text(angle = 25, hjust = 1), legend.position = "none")
+    ggsave(file.path(output_plot_dir, "rmax_support_methods.png"), plot = p_rmax, width = 7, height = 6, dpi = 300)
+
+    if (length(unique(na.omit(support_traits$Home.Range))) > 1L) {
+      p_rmax_hr <- ggplot(support_traits %>% filter(!is.na(Home.Range)),
+                          aes(x = Home.Range, y = R_max, fill = method)) +
+        geom_boxplot(alpha = 0.8) +
+        scale_y_log10(breaks = c(150, 250, 400, 650, 1000, 1600, 2500)) +
+        scale_fill_manual(values = colors, drop = TRUE) +
+        theme_classic() +
+        labs(x = "Species Home Range", y = "Optimal R_max (m, log scale)", fill = "Algorithm") +
+        theme(legend.position = "bottom")
+      ggsave(file.path(output_plot_dir, "rmax_by_homerange.png"), plot = p_rmax_hr, width = 8, height = 6, dpi = 300)
+    }
+  }
+
+  # Optimal normalized merge ratio u in [0, 1]
+  if ("u" %in% names(support_best)) {
+    p_u <- ggplot(support_best %>% mutate(method = factor(method, levels = intersect(c("voronoiTessellations", "regionGrowing", "graphDiffusion"), unique(method)))),
+                  aes(x = method, y = u, fill = method)) +
+      geom_boxplot(alpha = 0.8, outlier.shape = NA) +
+      geom_jitter(width = 0.15, size = 1.8, shape = 21, color = "black", alpha = 0.8) +
+      scale_fill_manual(values = colors, drop = TRUE) +
+      theme_classic() +
+      labs(x = "Algorithm", y = "Optimal Normalized Merge Ratio u (0 = K0, 1 = N0)") +
+      theme(axis.text.x = element_text(angle = 25, hjust = 1), legend.position = "none")
+    ggsave(file.path(output_plot_dir, "u_support_methods.png"), plot = p_u, width = 7, height = 6, dpi = 300)
+  }
+
+  # Optimal gamma (regionGrowing) and eta (graphDiffusion)
+  if (all(c("gamma", "eta") %in% names(support_best))) {
+    sens_df <- support_best %>%
+      filter(method %in% c("regionGrowing", "graphDiffusion")) %>%
+      mutate(param_val = ifelse(method == "regionGrowing", gamma, eta),
+             param_label = ifelse(method == "regionGrowing", "regionGrowing (gamma)", "graphDiffusion (eta)"))
+    if (nrow(sens_df) > 0L) {
+      p_sens <- ggplot(sens_df, aes(x = param_label, y = param_val + 0.01, fill = method)) +
+        geom_boxplot(alpha = 0.8, outlier.shape = NA) +
+        geom_jitter(width = 0.15, size = 1.8, shape = 21, color = "black", alpha = 0.8) +
+        scale_y_log10(breaks = c(0.01, 0.1, 1, 10), labels = c("0", "0.1", "1", "10")) +
+        scale_fill_manual(values = colors, drop = TRUE) +
+        theme_classic() +
+        labs(x = "Method (Sensitivity Parameter)", y = "Optimal Sensitivity Value (log10(val + 0.01))") +
+        theme(legend.position = "none")
+      ggsave(file.path(output_plot_dir, "sensitivity_support_methods.png"), plot = p_sens, width = 6.5, height = 6, dpi = 300)
+    }
+  }
+  
 } else {
   cat("Skipping Support Kappa Plot: BayesOptSupport_params.csv not found.\n")
 }

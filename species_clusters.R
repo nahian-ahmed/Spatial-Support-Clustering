@@ -104,14 +104,35 @@ PARAM_UPPER <- 10
 INIT_LOWER <- -2
 INIT_UPPER <- 2
 
-# Unified Spatial Support Fixed Hyperparameters (BO tunes kappa only)
+
+
+# Support-method BO budgets (init LHS + BO iterations)
+support_bo_config <- list(
+  voronoiTessellations = list(
+    n_init = 12L, n_iter = 28L,
+    R_max_grid = c(150, 250, 400, 650, 1000, 1600, 2500)
+  ),
+  regionGrowing = list(
+    n_init = 16L, n_iter = 34L,
+    R_max_grid = c(150, 250, 400, 650, 1000, 1600, 2500)
+  ),
+  graphDiffusion = list(
+    n_init = 16L, n_iter = 34L,
+    R_max_grid = c(300, 450, 650, 1000, 1600, 2500)
+  )
+)
+
 support_rho <- 0.5
 support_R_max <- 500
 support_B <- support_R_max
 support_gamma <- 1.0
 support_eta <- 1.0
-support_H <- NULL          # NULL -> auto floor(R_max / delta_max)
+support_H <- NULL              # NULL -> auto floor(R_max / delta_max)
 support_connectivity <- 8L
+
+# Visual diagnostic snapshot setting
+snapshot_R_max <- 500
+
 
 min_uniloc_points <- 2
 max_uniloc_points <- 10
@@ -362,19 +383,19 @@ for (m_name in names(all_site_geometries)) {
     all_w_matrices[[m_name]] <- generate_overlap_matrix(all_site_geometries[[m_name]], cov_tif_albers)
   }
 }
+# === 5.4b OPTIONAL DIAGNOSTIC SNAPSHOT FOR UNIFIED SPATIAL SUPPORT METHODS ===
+if (plot_site_clusters && length(methods_to_plot_support) > 0L) {
+  cat(sprintf("\n--- Plotting unified spatial support snapshot (kappa = 80, R_max = %.0fm) ---\n",
+              snapshot_R_max))
 
-# === 5.4b PRECOMPUTE UNIFIED SPATIAL SUPPORT ATOMIC SUPPORTS & MERGE TREES ===
-support_cache <- list()
-if (length(methods_to_plot_support) > 0L) {
-  cat("\n--- Precomputing unified spatial support caches (atomic supports + merge trees) ---\n")
-  support_cache <- build_support_merge_cache(
+  snap_cache <- build_support_merge_cache(
     method_names = methods_to_plot_support,
     checklists_df = train_df_spatial_input,
     cov_raster = cov_tif_albers,
     state_covs = state_cov_names,
     rho = support_rho,
-    R_max = support_R_max,
-    B = support_B,
+    R_max = snapshot_R_max,
+    B = snapshot_R_max,
     gamma = support_gamma,
     eta = support_eta,
     H = support_H,
@@ -382,41 +403,38 @@ if (length(methods_to_plot_support) > 0L) {
     verify = TRUE
   )
 
-  # Optional visual diagnostic snapshot at kappa = 80 across the three new methods
-  if (plot_site_clusters) {
-    cat("--- Plotting unified spatial support snapshot (kappa = 80) ---\n")
-    snap_clusts <- list()
-    snap_geoms <- list()
-    snap_ws <- list()
+  snap_clusts <- list()
+  snap_geoms <- list()
+  snap_ws <- list()
 
-    for (m_name in names(support_cache)) {
-      cut50 <- cut_merge_tree(
-        merge_tree = support_cache[[m_name]]$tree,
-        atomic_res = support_cache[[m_name]]$atomic,
-        kappa = 80,
-        cov_raster = cov_tif_albers,
-        rebuild_geoms = (m_name != "graphDiffusion")
-      )
-      snap_clusts[[m_name]] <- cut50$data
-      snap_geoms[[m_name]] <- cut50$geoms
-      snap_ws[[m_name]] <- scale_support_to_area(cut50$W, cov_tif_albers)
-    }
-
-    plot_sites(
-      base_train_df = master_train_df,
-      all_clusterings = snap_clusts,
-      all_site_geometries = snap_geoms,
-      elevation_raster = cov_tif_albers_raw,
-      methods_to_plot = names(snap_clusts),
-      boundary_shp_path = boundary_shapefile_path,
-      output_path = file.path(output_dir, "sites_support_kappa80.png"),
-      cluster_labels = TRUE,
-      all_w_matrices = snap_ws,
-      ncol = 3L
+  for (m_name in names(snap_cache)) {
+    cut_snap <- cut_merge_tree(
+      merge_tree = snap_cache[[m_name]]$tree,
+      atomic_res = snap_cache[[m_name]]$atomic,
+      kappa = 80,
+      cov_raster = cov_tif_albers,
+      rebuild_geoms = (m_name != "graphDiffusion")
     )
-    rm(snap_clusts, snap_geoms, snap_ws)
-    gc()
+    snap_clusts[[m_name]] <- cut_snap$data
+    snap_geoms[[m_name]] <- cut_snap$geoms
+    snap_ws[[m_name]] <- scale_support_to_area(cut_snap$W, cov_tif_albers)
   }
+
+  plot_sites(
+    base_train_df = master_train_df,
+    all_clusterings = snap_clusts,
+    all_site_geometries = snap_geoms,
+    elevation_raster = cov_tif_albers_raw,
+    methods_to_plot = names(snap_clusts),
+    boundary_shp_path = boundary_shapefile_path,
+    output_path = file.path(output_dir, "sites_support_kappa80.png"),
+    cluster_labels = TRUE,
+    all_w_matrices = snap_ws,
+    ncol = 3L
+  )
+
+  rm(snap_cache, snap_clusts, snap_geoms, snap_ws, cut_snap)
+  gc()
 }
 
 # === 5.5 TEST & VALIDATION SPATIAL STRUCTURES (Precomputed ONCE) ===
@@ -475,6 +493,12 @@ get_species_obs_df <- function(sp_name, year) {
 
 obs_formula <- as.formula(paste("~", paste(obs_cov_names, collapse = " + ")))
 state_formula <- as.formula(paste("~", paste(state_cov_names, collapse = " + ")))
+
+# Persistent cross-species (atomic + merge_tree) caches, one per support method
+support_tree_caches <- setNames(
+  lapply(methods_to_plot_support, function(...) new.env(parent = emptyenv())),
+  methods_to_plot_support
+)
 
 cat("\n###############################################\n")
 cat("STARTING SPECIES MODEL FITTING LOOP\n")
@@ -582,9 +606,8 @@ for (species_name in species_names) {
       rm(current_geoms, split_res)
 
     } else if (is_support_method(method_name)) {
-      cat("  Optimizing kappa... ")
-
-      cached <- support_cache[[method_name]]
+      cfg <- support_bo_config[[method_name]]
+      cat(sprintf("  Optimizing (%s)... ", method_name))
 
       opt_res <- bayesianOptimizedSupport(
         method = method_name,
@@ -596,19 +619,16 @@ for (species_name in species_names) {
         albers_crs = albers_crs_str,
         area_raster = area_j_raster,
         rho = support_rho,
-        R_max = support_R_max,
-        B = support_B,
-        gamma = support_gamma,
-        eta = support_eta,
-        H = support_H,
+        R_max_grid = cfg$R_max_grid,
         connectivity = support_connectivity,
-        atomic_res = cached$atomic,
-        merge_tree = cached$tree,
+        tree_cache = support_tree_caches[[method_name]],
+        max_cache_entries = 250L,
         validation_df_ready = current_val_df_ready,
         full_raster_covs = full_raster_covs,
         buffer_m = buffer_m,
         hex_m = hex_m,
-        n_iter = bo_n_iter,
+        n_init = cfg$n_init,
+        n_iter = cfg$n_iter,
         n_reps = n_fit_repeats,
         stable_reps = n_fit_repeats,
         lower = PARAM_LOWER,
@@ -618,23 +638,32 @@ for (species_name in species_names) {
         rebuild_final_geoms = FALSE
       )
 
+      if (is.null(opt_res)) {
+        cat("BO FAILED.\n")
+        next
+      }
+
+      # Keep every round's actual decoded parameters (do NOT overwrite with winning Params)
       hist_df <- opt_res$History
       hist_df$species <- species_name
       hist_df$method <- method_name
-      hist_df$R_max <- opt_res$Params$R_max
-      hist_df$B <- opt_res$Params$B
-      hist_df$gamma <- opt_res$Params$gamma
-      hist_df$eta <- opt_res$Params$eta
-      hist_df$H <- opt_res$Params$H
-      hist_df <- hist_df[, c("species", "method", "Round", "rho", "kappa", "M_achieved", "AUC", "R_max", "B", "gamma", "eta", "H")]
+      hist_df <- hist_df[, c(
+        "species", "method", "Round", "rho", "u", "kappa", "N0", "K0",
+        "M_achieved", "AUC", "R_max", "B", "gamma", "eta", "H", "cache_hit"
+      )]
       all_support_bo_history[[length(all_support_bo_history) + 1]] <- hist_df
 
       final_res <- opt_res$Final_Result
       clust_df <- final_res$data
       w_matrix <- final_res$W_area
 
-      cat(sprintf("[Rho: %.2f, Kappa: %.2f, M: %d] ",
-                  support_rho, opt_res$Best_Kappa, nrow(w_matrix)))
+      cat(sprintf(
+        "[R_max: %.0fm, u: %.2f, Kappa: %.1f%%, M: %d, gamma: %s, eta: %s, hits: %d/%d] ",
+        opt_res$Params$R_max, opt_res$Params$u, opt_res$Best_Kappa, nrow(w_matrix),
+        ifelse(is.na(opt_res$Params$gamma), "NA", sprintf("%.3f", opt_res$Params$gamma)),
+        ifelse(is.na(opt_res$Params$eta), "NA", sprintf("%.3f", opt_res$Params$eta)),
+        sum(hist_df$cache_hit, na.rm = TRUE), nrow(hist_df)
+      ))
 
       bo_stat <- summarize_clusterings(
         all_clusterings = setNames(list(clust_df), method_name),
@@ -737,6 +766,25 @@ for (species_name in species_names) {
      current_spatial_input, current_val_df_ready)
   gc()
 
+
+  # --- Per-species checkpoint save ---
+  if (length(all_param_results) > 0L) {
+    write.csv(dplyr::bind_rows(all_param_results), file.path(output_dir, "estimated_parameters.csv"), row.names = FALSE)
+  }
+  if (length(all_pred_results) > 0L) {
+    write.csv(dplyr::bind_rows(all_pred_results), file.path(output_dir, "predictive_performance.csv"), row.names = FALSE)
+  }
+  if (length(all_bo_clustering_stats) > 0L) {
+    write.csv(dplyr::bind_rows(all_bo_clustering_stats), file.path(output_dir, "bo_clustering_stats.csv"), row.names = FALSE)
+  }
+  if (length(all_bayesopt_history) > 0L) {
+    tmp_cg <- dplyr::bind_rows(all_bayesopt_history)[, c("species", "Round", "rho", "kappa", "AUC")]
+    write.csv(tmp_cg, file.path(output_dir, "clustGeo_params.csv"), row.names = FALSE)
+  }
+  if (length(all_support_bo_history) > 0L) {
+    write.csv(dplyr::bind_rows(all_support_bo_history), file.path(output_dir, "BayesOptSupport_params.csv"), row.names = FALSE)
+  }
+
 } # End Species Loop
 
 # Save Final Results
@@ -752,7 +800,7 @@ if (length(all_bo_clustering_stats) > 0L) {
   write.csv(dplyr::bind_rows(all_bo_clustering_stats), file.path(output_dir, "bo_clustering_stats.csv"), row.names = FALSE)
 }
 
-# Save BayesOptClustGeo History (original schema preserved)
+# Save BayesOptClustGeo History
 if (length(all_bayesopt_history) > 0L) {
   full_history_df <- dplyr::bind_rows(all_bayesopt_history)
   full_history_df <- full_history_df[, c("species", "Round", "rho", "kappa", "AUC")]

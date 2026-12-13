@@ -209,38 +209,117 @@ bayesianOptimizedClustGeo <- function(
 }
 
 
-#' Bayesian Optimization for Unified Spatial Support Methods
+#' Internal helper: deterministic stratified Latin Hypercube design in base R
+.bo_make_lhs_grid <- function(bounds, n_init, seed = 123L) {
+  old_seed <- if (exists(".Random.seed", envir = .GlobalEnv)) get(".Random.seed", envir = .GlobalEnv) else NULL
+  on.exit({
+    if (!is.null(old_seed)) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+  }, add = TRUE)
+  set.seed(seed)
+
+  p_names <- names(bounds)
+  d <- length(p_names)
+  grid_mat <- matrix(0.0, nrow = n_init, ncol = d)
+
+  for (j in seq_len(d)) {
+    lo <- bounds[[j]][1]
+    hi <- bounds[[j]][2]
+    # Stratified jittered quantiles ensure full-range coverage on every axis
+    u_strat <- (sample.int(n_init) - stats::runif(n_init)) / n_init
+    grid_mat[, j] <- lo + u_strat * (hi - lo)
+  }
+
+  df <- as.data.frame(grid_mat)
+  colnames(df) <- p_names
+  return(df)
+}
+
+
+#' Internal helper: snap continuous index r_idx in [0.5, L + 0.5] to R_max ladder
+.bo_snap_R_max <- function(r_idx, R_max_grid) {
+  L <- length(R_max_grid)
+  idx <- max(1L, min(L, as.integer(round(r_idx))))
+  return(as.numeric(R_max_grid[idx]))
+}
+
+#' Internal helper: decode log10_param in [-2, 1] -> [0, 9.99] with optional cache quantization
+.bo_decode_support_param <- function(log10_p, param_step = 0.1) {
+  lp <- if (!is.null(param_step) && param_step > 0) {
+    round(log10_p / param_step) * param_step
+  } else {
+    log10_p
+  }
+  lp <- max(-2.0, min(1.0, lp))
+  val <- max(0.0, 10^lp - 0.01)
+  return(round(val, 4))
+}
+
+
+#' Internal helper: fetch or build (atomic_res, merge_tree) from cross-species cache
+.bo_get_or_build_tree <- function(
+  method,
+  R_max_val,
+  param_val,
+  train_data,
+  cov_tif_albers,
+  state_covs,
+  rho,
+  connectivity,
+  tree_cache = NULL,
+  max_cache_entries = 250L
+) {
+  key <- sprintf("%s|R=%.0f|p=%.4f|rho=%.2f|conn=%d",
+                 method, R_max_val, param_val, rho, as.integer(connectivity))
+
+  if (!is.null(tree_cache) && exists(key, envir = tree_cache, inherits = FALSE)) {
+    return(get(key, envir = tree_cache, inherits = FALSE))
+  }
+
+  atomic_res <- build_atomic_support(
+    method_name = method,
+    checklists_df = train_data,
+    cov_raster = cov_tif_albers,
+    state_covs = state_covs,
+    R_max = R_max_val,
+    B = R_max_val,
+    gamma = if (method == "regionGrowing") param_val else 1.0,
+    eta = if (method == "graphDiffusion") param_val else 1.0,
+    H = NULL,
+    connectivity = connectivity,
+    return_geoms = FALSE
+  )
+
+  # Keep only columns needed downstream to keep cached objects lightweight in RAM
+  atomic_res$geoms <- NULL
+  keep_cols <- intersect(c("checklist_id", "site", "cell_id", "longitude", "latitude"), names(atomic_res$data))
+  atomic_res$data <- atomic_res$data[, keep_cols, drop = FALSE]
+
+  merge_tree <- build_merge_tree(
+    atomic_res = atomic_res,
+    cov_raster = cov_tif_albers,
+    rho = rho,
+    state_covs = state_covs,
+    min_clusters = 1L,
+    connectivity = connectivity
+  )
+
+  entry <- list(atomic = atomic_res, tree = merge_tree)
+
+  if (!is.null(tree_cache)) {
+    if (length(ls(envir = tree_cache)) < max_cache_entries) {
+      assign(key, entry, envir = tree_cache)
+    }
+  }
+
+  return(entry)
+}
+
+
+#' Multi-Parameter Bayesian Optimization for Unified Spatial Support Methods
 #'
-#' Tunes `kappa` (target clusters as % of N_0) via Bayesian Optimization for
-#' `"voronoi"`, `"regionGrowing"`, or `"graphDiffusion"` while holding `rho`
-#' and method-specific support hyperparameters fixed.
-#'
-#' @param method One of `"voronoiTessellations"`, `"regionGrowing"`, `"graphDiffusion"`.
-#' @param train_data Training checklists (with current species `species_observed`).
-#' @param validation_data Held-out validation checklists (ignored if `validation_df_ready` given).
-#' @param state_covs Character vector of state covariate names.
-#' @param obs_covs Character vector of observation covariate names.
-#' @param cov_tif_albers Standardized projected `terra::SpatRaster`.
-#' @param albers_crs Projection string (used if `validation_df_ready` is NULL).
-#' @param area_raster Cell area raster (used if `validation_df_ready` is NULL).
-#' @param rho Fixed mixing weight in `[0, 1]` for agglomerative merging (default `0.5`).
-#' @param R_max Maximum spatial reach in meters (default `500`).
-#' @param B Travel budget for `regionGrowing` (defaults to `R_max`).
-#' @param gamma Covariate resistance sensitivity for `regionGrowing` (default `1.0`).
-#' @param eta Conductance decay sensitivity for `graphDiffusion` (default `1.0`).
-#' @param H Diffusion horizon for `graphDiffusion` (`NULL` = `floor(R_max / delta_max)`).
-#' @param connectivity Grid connectivity (`4L` or `8L`, default `8L`).
-#' @param atomic_res Optional precomputed output from `build_atomic_support()`.
-#' @param merge_tree Optional precomputed `support_merge_tree` from `build_merge_tree()`.
-#' @param validation_df_ready Optional precomputed validation DF with `area_j`.
-#' @param full_raster_covs Optional precomputed `data.frame` of full raster covariates.
-#' @param buffer_m Buffer radius for validation geometry preparation if needed.
-#' @param hex_m Hexagon resolution (m) for spatial subsampling validation.
-#' @param n_iter Number of BO iterations after initial grid.
-#' @param n_reps,stable_reps,lower,upper,init_lower,init_upper `occuPPM` fitting controls.
-#' @param rebuild_final_geoms Logical; build merged `sf` polygons on final cut if supported.
-#'
-#' @return Named list `(Optimization, Best_Kappa, Final_Result, History, Params)`.
+#' Tunes `(u, R_max)` for `voronoiTessellations` (2D), `(u, R_max, gamma)` for
+#' `regionGrowing` (3D), and `(u, R_max, eta)` for `graphDiffusion` (3D),
+#' holding `rho` fixed.
 bayesianOptimizedSupport <- function(
   method = c("voronoiTessellations", "regionGrowing", "graphDiffusion"),
   train_data,
@@ -251,21 +330,21 @@ bayesianOptimizedSupport <- function(
   albers_crs,
   area_raster,
   rho = 0.5,
-  R_max = 500,
-  B = R_max,
-  gamma = 1.0,
-  eta = 1.0,
-  H = NULL,
+  R_max_grid = NULL,
+  log10_param_bounds = c(-2.0, 1.0),
+  param_cache_step = 0.1,
   connectivity = 8L,
-  atomic_res = NULL,
-  merge_tree = NULL,
+  tree_cache = NULL,
+  max_cache_entries = 250L,
   validation_df_ready = NULL,
   full_raster_covs = NULL,
   buffer_m = 200,
   hex_m = 100,
-  n_iter = 9,
-  n_reps = 3,
-  stable_reps = 3,
+  n_init = NULL,
+  n_iter = NULL,
+  lhs_seed = 123L,
+  n_reps = 15,
+  stable_reps = 4,
   lower = -Inf,
   upper = Inf,
   init_lower = -Inf,
@@ -273,41 +352,22 @@ bayesianOptimizedSupport <- function(
   rebuild_final_geoms = FALSE
 ) {
   method <- match.arg(method)
+  is_3d <- method %in% c("regionGrowing", "graphDiffusion")
 
-  # --- 1. BUILD OR REUSE ATOMIC SUPPORT & MERGE TREE ---
-  if (is.null(atomic_res)) {
-    cat(sprintf("  [%s] Building atomic supports (R_max=%.0fm)...\n", method, R_max))
-    atomic_res <- build_atomic_support(
-      method_name = method,
-      checklists_df = train_data,
-      cov_raster = cov_tif_albers,
-      state_covs = state_covs,
-      R_max = R_max,
-      B = B,
-      gamma = gamma,
-      eta = eta,
-      H = H,
-      connectivity = connectivity
-    )
+  # Default method-specific R_max ladders and BO budgets
+  if (is.null(R_max_grid)) {
+    R_max_grid <- if (method == "graphDiffusion") {
+      c(300, 450, 650, 1000, 1600, 2500)
+    } else {
+      c(150, 250, 400, 650, 1000, 1600, 2500)
+    }
   }
+  R_max_grid <- sort(unique(as.numeric(R_max_grid)))
 
-  if (is.null(merge_tree)) {
-    cat(sprintf("  [%s] Building merge tree (rho=%.2f)...\n", method, rho))
-    merge_tree <- build_merge_tree(
-      atomic_res = atomic_res,
-      cov_raster = cov_tif_albers,
-      rho = rho,
-      state_covs = state_covs,
-      min_clusters = 1L,
-      connectivity = connectivity
-    )
-  }
+  if (is.null(n_init)) n_init <- if (is_3d) 16L else 12L
+  if (is.null(n_iter)) n_iter <- if (is_3d) 34L else 28L
 
-  N0 <- merge_tree$N0
-  K0 <- merge_tree$K0_reached
-  kappa_min_achievable <- (K0 / N0) * 100.0
-
-  # --- 2. PREP DATA (Validation & Raster Covs) ---
+  # --- 1. PREP DATA (Validation & Raster Covs) ---
   if (is.null(validation_df_ready)) {
     cat(sprintf("  [%s] Preparing validation data...\n", method))
     val_prep <- prepare_test_spatial_structures(
@@ -322,8 +382,8 @@ bayesianOptimizedSupport <- function(
 
   n_obs <- sum(validation_df_ready$species_observed, na.rm = TRUE)
   cat(sprintf(
-    "    [Diag %s] N0=%d, K0=%d (min kappa=%.1f%%) | Val: %d rows, %d dets (%.1f%%)\n",
-    method, N0, K0, kappa_min_achievable,
+    "    [Diag %s] %dD BO (%d init + %d iter) | R_max in [%.0f, %.0f]m | Val: %d rows, %d dets (%.1f%%)\n",
+    method, if (is_3d) 3L else 2L, n_init, n_iter, min(R_max_grid), max(R_max_grid),
     nrow(validation_df_ready), n_obs, (n_obs / nrow(validation_df_ready)) * 100
   ))
 
@@ -336,139 +396,228 @@ bayesianOptimizedSupport <- function(
 
   obs_formula <- as.formula(paste("~", paste(obs_covs, collapse = " + ")))
   state_formula <- as.formula(paste("~", paste(state_covs, collapse = " + ")))
-  cell_area_km2 <- atomic_res$meta$cell_area_km2
 
-  # Cache scores by achieved cluster count M so identical cuts do not refit occuPPM
+  # Per-species score cache & detailed round log
   eval_cache <- new.env(parent = emptyenv())
+  round_logs <- list()
+  round_counter <- 0L
 
-  # --- 3. FITNESS FUNCTION ---
-  support_fit <- function(kappa) {
+  # Core evaluator shared by 2D and 3D BO wrappers
+  eval_candidate <- function(u, r_idx, log10_param = NA_real_) {
     umf <- NULL
     fm <- NULL
     cut_res <- NULL
     w_area <- NULL
 
+    R_max_val <- .bo_snap_R_max(r_idx, R_max_grid)
+    param_val <- if (is_3d) .bo_decode_support_param(log10_param, param_cache_step) else 0.0
+
+    score <- 0.0
+    N0 <- NA_integer_
+    K0 <- NA_integer_
+    M_achieved <- NA_integer_
+    H_val <- NA_integer_
+    cache_hit <- FALSE
+
     tryCatch({
-      M_target <- max(1L, as.integer(round(N0 * (kappa / 100.0))))
-      M_achieved <- max(K0, min(N0, M_target))
-      cache_key <- as.character(M_achieved)
-
-      if (exists(cache_key, envir = eval_cache, inherits = FALSE)) {
-        return(list(Score = get(cache_key, envir = eval_cache, inherits = FALSE), Pred = 0))
-      }
-
-      cut_res <- cut_merge_tree(
-        merge_tree = merge_tree,
-        atomic_res = atomic_res,
-        M = M_achieved,
-        kappa = kappa,
-        cov_raster = NULL,
-        rebuild_geoms = FALSE
+      entry <- .bo_get_or_build_tree(
+        method = method,
+        R_max_val = R_max_val,
+        param_val = param_val,
+        train_data = train_data,
+        cov_tif_albers = cov_tif_albers,
+        state_covs = state_covs,
+        rho = rho,
+        connectivity = connectivity,
+        tree_cache = tree_cache,
+        max_cache_entries = max_cache_entries
       )
 
-      # Scale fractional support weights [0, 1] to area weights (km^2) for occuPPM
-      w_area <- scale_support_to_area(cut_res$W, cov_tif_albers, cell_area_km2 = cell_area_km2)
+      atomic_res <- entry$atomic
+      merge_tree <- entry$tree
+      N0 <- merge_tree$N0
+      K0 <- merge_tree$K0_reached
+      cell_area_km2 <- atomic_res$meta$cell_area_km2
+      if (method == "graphDiffusion") H_val <- atomic_res$meta$params$H
 
-      umf <- prepare_occuPPM_data(train_data, cut_res$data, w_area, obs_covs, full_raster_covs)
+      # Map normalized merge ratio u in [0, 1] onto feasible [K0, N0]
+      u_clamped <- max(0.0, min(1.0, as.numeric(u)))
+      M_achieved <- as.integer(round(K0 + u_clamped * (N0 - K0)))
+      M_achieved <- max(K0, min(N0, M_achieved))
 
-      fm <- fit_occuPPM_model(
-        umf, state_formula, obs_formula,
-        n_reps = n_reps, stable_reps = stable_reps,
-        optimizer = "nlminb",
-        lower = lower,
-        upper = upper,
-        init_lower = init_lower,
-        init_upper = init_upper
-      )
+      eval_key <- sprintf("R=%.0f|p=%.4f|M=%d", R_max_val, param_val, M_achieved)
 
-      if (is.null(fm)) {
-        assign(cache_key, 0, envir = eval_cache)
-        return(list(Score = 0, Pred = 0))
+      if (exists(eval_key, envir = eval_cache, inherits = FALSE)) {
+        score <- get(eval_key, envir = eval_cache, inherits = FALSE)
+        cache_hit <- TRUE
+      } else {
+        cut_res <- cut_merge_tree(
+          merge_tree = merge_tree,
+          atomic_res = atomic_res,
+          M = M_achieved,
+          cov_raster = NULL,
+          rebuild_geoms = FALSE
+        )
+
+        w_area <- scale_support_to_area(cut_res$W, cov_tif_albers, cell_area_km2 = cell_area_km2)
+        umf <- prepare_occuPPM_data(train_data, cut_res$data, w_area, obs_covs, full_raster_covs)
+
+        fm <- fit_occuPPM_model(
+          umf, state_formula, obs_formula,
+          n_reps = n_reps, stable_reps = stable_reps,
+          optimizer = "nlminb",
+          lower = lower,
+          upper = upper,
+          init_lower = init_lower,
+          init_upper = init_upper
+        )
+
+        if (!is.null(fm)) {
+          est_alphas <- coef(fm, "det")
+          est_betas <- coef(fm, "state")
+          score <- .bo_eval_on_val_splits(est_betas, est_alphas, val_splits, state_formula, obs_formula)
+        }
+
+        assign(eval_key, score, envir = eval_cache)
+        rm(cut_res, w_area, umf, fm)
+        gc()
       }
-
-      est_alphas <- coef(fm, "det")
-      est_betas <- coef(fm, "state")
-
-      rm(cut_res, w_area, umf, fm)
-      gc()
-
-      mean_auc <- .bo_eval_on_val_splits(est_betas, est_alphas, val_splits, state_formula, obs_formula)
-      assign(cache_key, mean_auc, envir = eval_cache)
-      return(list(Score = mean_auc, Pred = 0))
-
+    
     }, error = function(e) {
+      warning(sprintf("[%s] eval_candidate error: %s", method, conditionMessage(e)))
       if (exists("w_area")) rm(w_area)
       if (exists("umf")) rm(umf)
       gc()
-      return(list(Score = 0, Pred = 0))
+      score <<- 0.0
     })
+
+    round_counter <<- round_counter + 1L
+    realized_kappa <- if (!is.na(N0) && N0 > 0L && !is.na(M_achieved)) {
+      round(100.0 * (M_achieved / N0), 2)
+    } else {
+      NA_real_
+    }
+
+    round_logs[[round_counter]] <<- data.frame(
+      Round = round_counter,
+      rho = rho,
+      u = as.numeric(u),
+      kappa = realized_kappa,
+      N0 = N0,
+      K0 = K0,
+      M_achieved = M_achieved,
+      AUC = score,
+      R_max = R_max_val,
+      B = if (method == "regionGrowing") R_max_val else NA_real_,
+      gamma = if (method == "regionGrowing") param_val else NA_real_,
+      eta = if (method == "graphDiffusion") param_val else NA_real_,
+      H = H_val,
+      cache_hit = cache_hit
+    )
+
+    return(list(Score = score, Pred = 0))
   }
 
-  # --- 4. CONFIGURE KAPPA SEARCH RANGE & RUN BO ---
-  init_kappa_values <- c(5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95)
-  kappa_lower <- max(5, ceiling(kappa_min_achievable))
-  kappa_upper <- 95
+  # --- 2. DEFINE BOUNDS, INITIAL LHS GRID, AND RUN BO ---
+  r_idx_bounds <- c(0.5, length(R_max_grid) + 0.5)
 
-  if (kappa_lower < kappa_upper - 1) {
-    if (kappa_lower <= 5) {
-      init_k <- init_kappa_values
-    } else {
-      # Keep the same 11-point initial grid budget within the feasible [kappa_lower, 95] range
-      n_distinct_M <- max(2L, as.integer(round(N0 * (kappa_upper / 100.0))) - K0 + 1L)
-      n_init <- min(length(init_kappa_values), n_distinct_M)
-      init_k <- sort(unique(round(seq(kappa_lower, kappa_upper, length.out = n_init), 2)))
+  if (method == "voronoiTessellations") {
+    search_bounds <- list(
+      u = c(0.0, 1.0),
+      r_idx = r_idx_bounds
+    )
+    bo_fun <- function(u, r_idx) eval_candidate(u = u, r_idx = r_idx)
+  } else if (method == "regionGrowing") {
+    search_bounds <- list(
+      u = c(0.0, 1.0),
+      r_idx = r_idx_bounds,
+      log10_gamma = log10_param_bounds
+    )
+    bo_fun <- function(u, r_idx, log10_gamma) {
+      eval_candidate(u = u, r_idx = r_idx, log10_param = log10_gamma)
     }
-    search_grid <- data.frame(kappa = init_k)
+  } else {
+    search_bounds <- list(
+      u = c(0.0, 1.0),
+      r_idx = r_idx_bounds,
+      log10_eta = log10_param_bounds
+    )
+    bo_fun <- function(u, r_idx, log10_eta) {
+      eval_candidate(u = u, r_idx = r_idx, log10_param = log10_eta)
+    }
+  }
 
-    res <- rBayesianOptimization::BayesianOptimization(
-      FUN = support_fit,
-      bounds = list(kappa = c(kappa_lower, kappa_upper)),
-      init_grid_dt = search_grid,
+  init_grid <- .bo_make_lhs_grid(search_bounds, n_init = n_init, seed = lhs_seed)
+
+  res <- tryCatch(
+    rBayesianOptimization::BayesianOptimization(
+      FUN = bo_fun,
+      bounds = search_bounds,
+      init_grid_dt = init_grid,
       init_points = 0,
       n_iter = n_iter,
       acq = "ucb",
       verbose = TRUE
-    )
+    ),
+    error = function(e) {
+      warning(sprintf("[%s] BayesianOptimization halted early: %s", method, conditionMessage(e)))
+      return(NULL)
+    }
+  )
 
-    best_kappa <- as.numeric(res$Best_Par["kappa"])
-    hist_df <- as.data.frame(res$History)
-    colnames(hist_df)[colnames(hist_df) == "Value"] <- "AUC"
+  # --- 3. EXTRACT BEST CONFIGURATION FROM DECODED ROUND LOG ---
+  hist_df <- dplyr::bind_rows(round_logs)
+  valid_idx <- which(!is.na(hist_df$M_achieved))
+  if (nrow(hist_df) == 0L || length(valid_idx) == 0L) {
+    warning(sprintf("[%s] No valid BO evaluations completed; returning NULL.", method))
+    return(NULL)
+  }
+
+  best_idx <- valid_idx[which.max(hist_df$AUC[valid_idx])]
+  best_row <- hist_df[best_idx, , drop = FALSE]
+  
+  best_R_max <- best_row$R_max
+  best_param <- if (method == "regionGrowing") {
+    best_row$gamma
+  } else if (method == "graphDiffusion") {
+    best_row$eta
   } else {
-    # Fallback when atomic supports are mostly isolated (K0 / N0 >= 94%)
-    warning(sprintf(
-      "[%s] K0/N0 = %.1f%% leaves no BO range below 95%%; evaluating fallback grid (consider increasing R_max).",
-      method, kappa_min_achievable
-    ))
-    fallback_k <- sort(unique(c(min(100, round(kappa_min_achievable, 2)), 100)))
-    scores <- vapply(fallback_k, function(k) support_fit(k)$Score, numeric(1))
-    best_idx <- which.max(scores)
-    best_kappa <- fallback_k[best_idx]
-    hist_df <- data.frame(
-      Round = seq_along(fallback_k),
-      kappa = fallback_k,
-      AUC = scores
-    )
-    res <- list(
-      Best_Par = c(kappa = best_kappa),
-      Best_Value = scores[best_idx],
-      History = hist_df
+    0.0
+  }
+
+  best_entry <- .bo_get_or_build_tree(
+    method = method,
+    R_max_val = best_R_max,
+    param_val = best_param,
+    train_data = train_data,
+    cov_tif_albers = cov_tif_albers,
+    state_covs = state_covs,
+    rho = rho,
+    connectivity = connectivity,
+    tree_cache = tree_cache,
+    max_cache_entries = max_cache_entries
+  )
+
+  # If polygons are needed for Voronoi at the end, rebuild atomic_res with geoms
+  final_atomic <- best_entry$atomic
+  if (isTRUE(rebuild_final_geoms) && method == "voronoiTessellations" && is.null(final_atomic$geoms)) {
+    final_atomic <- build_atomic_support(
+      method_name = method,
+      checklists_df = train_data,
+      cov_raster = cov_tif_albers,
+      state_covs = state_covs,
+      R_max = best_R_max
     )
   }
 
-  hist_df$rho <- rho
-  hist_df$M_achieved <- pmax(K0, pmin(N0, as.integer(round(N0 * (hist_df$kappa / 100.0)))))
-  hist_df <- hist_df[, c("Round", "rho", "kappa", "M_achieved", "AUC")]
-
-  # --- 5. BUILD FINAL MERGED RESULT AT BEST KAPPA ---
   final_cut <- cut_merge_tree(
-    merge_tree = merge_tree,
-    atomic_res = atomic_res,
-    kappa = best_kappa,
+    merge_tree = best_entry$tree,
+    atomic_res = final_atomic,
+    M = best_row$M_achieved,
     cov_raster = cov_tif_albers,
     rebuild_geoms = rebuild_final_geoms
   )
 
-  # Ensure final_cut$data carries current species' species_observed
   if ("species_observed" %in% names(train_data)) {
     obs_lut <- train_data[, c("checklist_id", "species_observed"), drop = FALSE]
     final_cut$data <- final_cut$data %>%
@@ -479,22 +628,28 @@ bayesianOptimizedSupport <- function(
   final_cut$W_area <- scale_support_to_area(
     final_cut$W,
     cov_tif_albers,
-    cell_area_km2 = cell_area_km2
+    cell_area_km2 = final_atomic$meta$cell_area_km2
   )
 
   return(list(
     Optimization = res,
-    Best_Kappa = best_kappa,
+    Best_Kappa = best_row$kappa,
+    Best_U = best_row$u,
     Final_Result = final_cut,
     History = hist_df,
     Params = list(
       method = method,
       rho = rho,
-      R_max = R_max,
-      B = if (method == "regionGrowing") B else NA_real_,
-      gamma = if (method == "regionGrowing") gamma else NA_real_,
-      eta = if (method == "graphDiffusion") eta else NA_real_,
-      H = if (method == "graphDiffusion") atomic_res$meta$params$H else NA_integer_,
+      u = best_row$u,
+      kappa = best_row$kappa,
+      M_achieved = best_row$M_achieved,
+      K0 = best_row$K0,
+      N0 = best_row$N0,
+      R_max = best_R_max,
+      B = best_row$B,
+      gamma = best_row$gamma,
+      eta = best_row$eta,
+      H = best_row$H,
       connectivity = connectivity
     )
   ))
